@@ -15,7 +15,11 @@ impl<C: cfg::Config> TransferStack<C> {
         }
     }
 
+    #[inline]
     pub(super) fn pop_all(&self) -> Option<usize> {
+        if self.head.load(Ordering::Relaxed) == super::Addr::<C>::NULL {
+            return None;
+        }
         let val = self.head.swap(super::Addr::<C>::NULL, Ordering::Acquire);
         test_println!("-> pop {:#x}", val);
         if val == super::Addr::<C>::NULL {

@@ -158,74 +158,92 @@ where
         }
     }
 
-    /// Marks this slot to be released, returning `true` if the slot can be
-    /// mutated *now* and `false` otherwise.
-    ///
-    /// This method checks if there are any references to this slot. If there _are_ valid
-    /// references, it just marks them for modification and returns and the next thread calling
-    /// either `clear_storage` or `remove_value` will try and modify the storage
-    fn mark_release(&self, gen: Generation<C>) -> Option<bool> {
+    /// Marks this slot to be released, or releases it immediately in a single CAS
+    /// when it is `Present` with zero outstanding references.
+    #[inline]
+    fn try_release_with<F, M>(
+        &self,
+        gen: Generation<C>,
+        offset: usize,
+        free: &F,
+        mutator: M,
+    ) -> bool
+    where
+        F: FreeList<C>,
+        M: FnOnce(Option<&mut T>) -> bool,
+    {
         let mut lifecycle = self.lifecycle.load(Ordering::Acquire);
-        let mut curr_gen;
-
-        // Try to advance the slot's state to "MARKED", which indicates that it
-        // should be removed when it is no longer concurrently accessed.
         loop {
-            curr_gen = LifecycleGen::from_packed(lifecycle).0;
+            let curr_gen = LifecycleGen::<C>::from_packed(lifecycle).0;
             test_println!(
-                "-> mark_release; gen={:?}; current_gen={:?};",
+                "-> try_release_with; gen={:?}; current_gen={:?};",
                 gen,
                 curr_gen
             );
 
-            // Is the slot still at the generation we are trying to remove?
             if gen != curr_gen {
-                return None;
+                return false;
             }
 
             let state = Lifecycle::<C>::from_packed(lifecycle).state;
-            test_println!("-> mark_release; state={:?};", state);
+            test_println!("-> try_release_with; state={:?};", state);
             match state {
                 State::Removing => {
-                    test_println!("--> mark_release; cannot release (already removed!)");
-                    return None;
+                    test_println!("--> try_release_with; cannot release (already removed!)");
+                    return false;
                 }
                 State::Marked => {
-                    test_println!("--> mark_release; already marked;");
-                    break;
+                    test_println!("--> try_release_with; already marked;");
+                    let refs = RefCount::<C>::from_packed(lifecycle);
+                    if refs.value == 0 {
+                        return self.release_with(gen, offset, free, mutator);
+                    }
+                    return true;
                 }
                 State::Present => {}
-            };
+            }
 
-            // Set the new state to `MARKED`.
-            let new_lifecycle = Lifecycle::<C>::MARKED.pack(lifecycle);
-            test_println!(
-                "-> mark_release; old_lifecycle={:#x}; new_lifecycle={:#x};",
-                lifecycle,
-                new_lifecycle
-            );
-
-            match self.lifecycle.compare_exchange(
-                lifecycle,
-                new_lifecycle,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => {
-                    test_println!("-> mark_release; retrying");
-                    lifecycle = actual;
+            let refs = RefCount::<C>::from_packed(lifecycle);
+            if refs.value == 0 {
+                // Fast path: no outstanding references; advance generation and
+                // transition directly to Removing in a single CAS.
+                let next_gen = gen.advance();
+                let new_lifecycle = LifecycleGen(next_gen).pack(State::Removing as usize);
+                match self.lifecycle.compare_exchange(
+                    lifecycle,
+                    new_lifecycle,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        let res = self
+                            .item
+                            .with_mut(|item| mutator(Some(unsafe { &mut *item })));
+                        free.push(offset, self);
+                        return res;
+                    }
+                    Err(actual) => {
+                        test_println!("-> try_release_with; retrying fast path");
+                        lifecycle = actual;
+                    }
+                }
+            } else {
+                // Slow path: outstanding guards exist; mark for deferred release.
+                let new_lifecycle = Lifecycle::<C>::MARKED.pack(lifecycle);
+                match self.lifecycle.compare_exchange(
+                    lifecycle,
+                    new_lifecycle,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => {
+                        test_println!("-> try_release_with; retrying mark");
+                        lifecycle = actual;
+                    }
                 }
             }
         }
-
-        // Unpack the current reference count to see if we can remove the slot now.
-        let refs = RefCount::<C>::from_packed(lifecycle);
-        test_println!("-> mark_release: marked; refs={:?};", refs);
-
-        // Are there currently outstanding references to the slot? If so, it
-        // will have to be removed when those references are dropped.
-        Some(refs.value == 0)
     }
 
     /// Mutates this slot.
@@ -378,31 +396,12 @@ where
         offset: usize,
         free: &F,
     ) -> bool {
-        let should_remove = match self.mark_release(gen) {
-            // If `mark_release` returns `Some`, a value exists at this
-            // generation. The bool inside this option indicates whether or not
-            // _we're_ allowed to remove the value.
-            Some(should_remove) => should_remove,
-            // Otherwise, the generation we tried to remove has already expired,
-            // and we did not mark anything for removal.
-            None => {
-                test_println!(
-                    "-> try_remove_value; nothing exists at generation={:?}",
-                    gen
-                );
-                return false;
+        self.try_release_with(gen, offset, free, |item| {
+            if let Some(inner) = item {
+                let _ = inner.take();
             }
-        };
-
-        test_println!("-> try_remove_value; marked!");
-
-        if should_remove {
-            // We're allowed to remove the slot now!
-            test_println!("-> try_remove_value; can remove now");
-            self.remove_value(gen, offset, free);
-        }
-
-        true
+            true
+        })
     }
 
     #[inline]
@@ -442,31 +441,11 @@ where
         offset: usize,
         free: &F,
     ) -> bool {
-        let should_clear = match self.mark_release(gen) {
-            // If `mark_release` returns `Some`, a value exists at this
-            // generation. The bool inside this option indicates whether or not
-            // _we're_ allowed to clear the value.
-            Some(should_clear) => should_clear,
-            // Otherwise, the generation we tried to remove has already expired,
-            // and we did not mark anything for removal.
-            None => {
-                test_println!(
-                    "-> try_clear_storage; nothing exists at generation={:?}",
-                    gen
-                );
-                return false;
-            }
-        };
-
-        test_println!("-> try_clear_storage; marked!");
-
-        if should_clear {
-            // We're allowed to remove the slot now!
-            test_println!("-> try_remove_value; can clear now");
-            return self.clear_storage(gen, offset, free);
-        }
-
-        true
+        self.try_release_with(gen, offset, free, |item| {
+            let cleared = item.map(|inner| Clear::clear(inner)).is_some();
+            test_println!("-> cleared: {}", cleared);
+            cleared
+        })
     }
 
     /// Clear this slot's storage
